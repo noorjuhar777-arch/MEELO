@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MEELO</title>
+<style>
+:root{--bg:#eef6f4;--ink:#0d2f36;--card:#fff;--act:#0b6e75;--sun:#ffc94a;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#0d2429;--ink:#e8f4f1;--card:#173a41;--act:#127f86;color-scheme:dark}}
+body{margin:0 auto;max-width:28rem;padding:1.25rem;background:var(--bg);color:var(--ink);font:17px/1.5 system-ui,sans-serif}
+h1{margin:0 0 1rem;display:inline-block;border-bottom:.35rem solid var(--sun)}
+[hidden]{display:none!important}
+input[type=text]{box-sizing:border-box;width:100%;padding:.8rem;font-size:1.1rem;border:2px solid var(--act);border-radius:.6rem;background:var(--card);color:var(--ink)}
+button{padding:.8rem 1.2rem;margin:.4rem .2rem 0 0;font:600 1rem system-ui;border:0;border-radius:2rem;background:var(--act);color:#fff}
+#log{height:50vh;overflow-y:auto;background:var(--card);border-radius:.8rem;padding:.6rem;margin:.6rem 0}
+#log p{margin:.3rem 0;overflow-wrap:anywhere}
+.me{text-align:right}
+</style>
+</head>
+<body>
+<h1>MEELO</h1>
+<p id="msg" role="status">Loading…</p>
+
+<section id="join" hidden>
+  <input type="text" id="code" placeholder="Invite code" autocomplete="off" maxlength="20">
+  <p><label><input type="checkbox" id="adult"> I am 18 or older</label></p>
+  <button id="joinBtn">Join MEELO</button>
+</section>
+
+<section id="home" hidden>
+  <p>Your ID: <b id="myId"></b></p>
+  <input type="text" id="nick" placeholder="Nickname (not your real name)" maxlength="20">
+  <button id="talk">Talk to someone</button>
+  <p>Never send money, documents, passwords or your location.</p>
+</section>
+
+<section id="chat" hidden>
+  <b id="who"></b>
+  <div id="log"></div>
+  <input type="text" id="text" placeholder="Message" maxlength="300">
+  <button id="send">Send</button>
+  <button id="next">Next</button>
+  <button id="block">Block</button>
+  <button id="report">Report</button>
+  <button id="stop">Home</button>
+</section>
+
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-app.js";
+import { getAuth, signInAnonymously } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js";
+import { getFirestore, doc, collection, getDoc, setDoc, updateDoc, addDoc, deleteDoc, writeBatch, runTransaction, onSnapshot, query, orderBy, serverTimestamp } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js";
+
+const app = initializeApp({
+  apiKey: "AIzaSyBI65Mr0jwjYR7m6yQ1H_0kJ65GS00eBHE",
+  authDomain: "meelonnnn.firebaseapp.com",
+  projectId: "meelonnnn",
+  appId: "1:352085538840:web:1ab21a08d6aa46facf2b6d"
+});
+const auth = getAuth(app), db = getFirestore(app);
+const $ = id => document.getElementById(id);
+const say = t => $('msg').textContent = t;
+const page = id => ['join','home','chat'].forEach(p => $(p).hidden = p !== id);
+let me, room, other, stops = [], mine = [], lines = [], timer;
+
+function home(data) {
+  $('myId').textContent = data.meeloId;
+  try { $('nick').value = localStorage.getItem('nick') || ''; } catch {}
+  page('home');
+}
+
+auth.authStateReady().then(async () => {
+  me = auth.currentUser?.uid;
+  const s = me && await getDoc(doc(db,'users',me));
+  say('');
+  if (s && s.exists()) home(s.data()); else page('join');
+}).catch(() => say('Could not connect. Refresh the page.'));
+
+$('joinBtn').onclick = async () => {
+  const code = $('code').value.trim().toUpperCase();
+  if (!/^[A-Z0-9-]{6,20}$/.test(code)) return say('Enter the full invite code.');
+  if (!$('adult').checked) return say('You must be 18 or older.');
+  try {
+    me = (await signInAnonymously(auth)).user.uid;
+    const data = { code, meeloId: 'M-' + Math.floor(100000 + Math.random()*900000), adult: true };
+    const b = writeBatch(db);
+    b.update(doc(db,'codes',code), { usedBy: me });
+    b.set(doc(db,'users',me), data);
+    await b.commit();
+    say(''); home(data);
+  } catch { say('That code is wrong or already used, or you are offline.'); }
+};
+
+async function find() {
+  const nick = $('nick').value.trim();
+  if (!nick) return say('Choose a nickname first.');
+  try { localStorage.setItem('nick', nick); } catch {}
+  page('chat'); $('log').textContent = ''; $('who').textContent = '';
+  say('Looking for someone…');
+  const lobby = doc(db,'lobby','next'), fresh = doc(collection(db,'rooms'));
+  try {
+    room = await runTransaction(db, async t => {
+      const w = (await t.get(lobby)).data();
+      if (w && w.uid !== me && w.at && Date.now() - w.at.toMillis() < 90000) {
+        const ref = doc(db,'rooms',w.room), r = (await t.get(ref)).data();
+        const blocked = (await t.get(doc(db,'users',me,'blocked',w.uid))).exists();
+        if (r && r.open && r.members.length === 1) {
+          if (blocked) throw new Error('blocked');
+          t.update(ref, { members: [w.uid, me], ['names.'+me]: nick });
+          t.delete(lobby);
+          return ref;
+        }
+      }
+      t.set(fresh, { members: [me], names: { [me]: nick }, open: true });
+      t.set(lobby, { uid: me, room: fresh.id, at: serverTimestamp() });
+      return fresh;
+    });
+  } catch { await leave(); return say('No one new right now. Try again soon.'); }
+
+  stops.push(onSnapshot(room, s => {
+    const r = s.data();
+    if (!r) return;
+    if (!r.open) return say('They left. Tap Next.');
+    if (r.members.length === 2) {
+      clearTimeout(timer);
+      other = r.members.find(u => u !== me);
+      $('who').textContent = 'Talking with ' + r.names[other];
+      say('');
+    }
+  }));
+  stops.push(onSnapshot(query(collection(room,'messages'), orderBy('at')), s => {
+    $('log').textContent = ''; lines = [];
+    s.forEach(d => {
+      const m = d.data(), p = document.createElement('p');
+      p.textContent = m.text;
+      if (m.from === me) p.className = 'me';
+      $('log').append(p);
+      lines.push((m.from === me ? 'me: ' : 'them: ') + m.text);
+    });
+    $('log').scrollTop = $('log').scrollHeight;
+  }));
+  timer = setTimeout(async () => { if (!other) { await leave(); say('No one is here yet. Tap Next to try again.'); } }, 90000);
+}
+
+async function leave() {
+  clearTimeout(timer);
+  stops.forEach(f => f()); stops = [];
+  const r = room, sent = mine, alone = !other;
+  room = other = null; mine = []; lines = [];
+  if (!r) return;
+  try {
+    if (alone) {
+      const lobby = doc(db,'lobby','next');
+      if ((await getDoc(lobby)).data()?.uid === me) await deleteDoc(lobby);
+    }
+    await updateDoc(r, { open: false });
+    await Promise.all(sent.map(deleteDoc));
+  } catch {}
+}
+
+$('talk').onclick = find;
+$('next').onclick = async () => { await leave(); find(); };
+$('stop').onclick = async () => { await leave(); say(''); page('home'); };
+$('send').onclick = async () => {
+  const text = $('text').value.trim();
+  if (!text || !other) return;
+  $('text').value = '';
+  try { mine.push(await addDoc(collection(room,'messages'), { from: me, text, at: serverTimestamp() })); }
+  catch { say('Not sent. They may have left.'); }
+};
+$('block').onclick = async () => {
+  if (!other) return;
+  try { await setDoc(doc(db,'users',me,'blocked',other), { at: serverTimestamp() }); }
+  catch { return say('Could not block. Try again.'); }
+  await leave(); page('home'); say('Blocked.');
+};
+$('report').onclick = async () => {
+  if (!other) return;
+  try {
+    await addDoc(collection(db,'reports'), { by: me, about: other, lines: lines.slice(-20), at: serverTimestamp() });
+    await setDoc(doc(db,'users',me,'blocked',other), { at: serverTimestamp() });
+  } catch { return say('Could not report. Try again.'); }
+  await leave(); page('home'); say('Reported and blocked.');
+};
+</script>
+</body>
+</html>
